@@ -2,28 +2,68 @@
 # docker-compose-dokploy.yml — Hermes Agent on Dokploy (Traefik + dokploy-network)
 #
 # Deploy: Dokploy > Project > Create Service > Compose
-#   - Provider: Git  →  repo rob-d3v/hermes-agent, branch main
+#   - Provider: Git  →  repo rob-d3v/hermes-agent, branch chore/dokploy-compose
 #   - Compose Path: docker-compose-dokploy.yml
 #
-# This is the Dokploy port of docker-compose-vps.yml. The Coolify-only
-# SERVICE_FQDN_* magic vars are gone; routing is done with Traefik labels.
+# ARCHITECTURE (changed after the upstream s6-overlay merge)
+# ---------------------------------------------------------
+# This used to run two containers (gateway + dashboard) on the bridge
+# dokploy-network. Upstream no longer supports that: the dashboard's
+# gateway-liveness detection needs a PID namespace shared with the gateway
+# process, which two isolated bridge containers do not have.
 #
-# Required env vars (set in Dokploy > Service > Environment):
-#   API_SERVER_KEY       openssl rand -hex 32   (protects OpenAI-compatible API)
-#   HERMES_API_DOMAIN    e.g. hermes-api.aniamodels.shop   (gateway / API)
-#   HERMES_DASH_DOMAIN   e.g. hermes.aniamodels.shop       (dashboard)
-#   HERMES_UID           optional, default 10000
-#   HERMES_GID           optional, default 10000
+# The supported shape is ONE container. s6-overlay (PID 1 = /init) supervises
+# both the gateway (the container CMD) and the dashboard (an s6-rc service
+# enabled with HERMES_DASHBOARD=1). Traefik routes two hostnames to two ports
+# on that single container.
+#
+# Do NOT set `entrypoint:` here. The image ENTRYPOINT is a dispatcher that
+# hands off to s6-overlay's /init, which runs the cont-init.d scripts (UID/GID
+# remap, chown, profile reconcile) before any service starts.
+#
+# Required env vars (Dokploy > Service > Environment):
+#   API_SERVER_KEY             openssl rand -hex 32   (bearer token for the API)
+#   HERMES_API_DOMAIN          e.g. hermes-api.aniamodels.shop   (gateway / API)
+#   HERMES_DASH_DOMAIN         e.g. hermes.aniamodels.shop       (dashboard)
+#   HERMES_DASH_USER           dashboard login username
+#   HERMES_DASH_PASSWORD_HASH  scrypt hash — see "Dashboard auth" below
+#   HERMES_DASH_SESSION_SECRET openssl rand -hex 32   (signs dashboard sessions)
+#   HERMES_DASH_HTPASSWD       htpasswd line for the Traefik outer gate,
+#                              e.g. `htpasswd -nB admin` (bcrypt) or the
+#                              existing apr1 line in .secrets/hermes_dash_htpasswd
+# Optional:
+#   HERMES_UID / HERMES_GID    default 10000
 #
 # DNS: point both domains (A records) to the VPS IP before deploy.
 #
+# Dashboard auth (MANDATORY as of the June 2026 upstream hardening)
+# -----------------------------------------------------------------
+# `--insecure` / HERMES_DASHBOARD_INSECURE are now no-ops. A non-loopback
+# dashboard bind FAILS CLOSED at startup unless a DashboardAuthProvider is
+# registered. We use the bundled password provider. Generate the hash without
+# ever writing the plaintext to disk or shell history:
+#
+#   docker run --rm -it nousresearch/hermes-agent python -c \
+#     "import getpass; from plugins.dashboard_auth.basic import hash_password; \
+#      print(hash_password(getpass.getpass('password: ')))"
+#
+# Store the result in .secrets/hermes_dash_password_hash and paste it into the
+# Dokploy env as HERMES_DASH_PASSWORD_HASH. Upstream notes the password
+# provider is not ideal for direct public-internet exposure, which is why the
+# Traefik basic-auth middleware below stays in front of it as an outer gate.
+# Two prompts is intentional: Traefik blocks internet scanners before they ever
+# reach the app. To collapse it to one, drop the `middlewares` label and move
+# to OAuth (HERMES_DASHBOARD_OAUTH_CLIENT_ID) or OIDC.
+#
 # Security:
-#   - The dashboard stores API keys. After deploy, protect HERMES_DASH_DOMAIN
-#     with Dokploy's HTTP Basic Auth middleware (Service > Advanced) before use.
-#   - Run first-time setup inside the container: `docker exec -it hermes hermes setup`
+#   - The API server grants full agent access INCLUDING terminal commands.
+#     API_SERVER_KEY is required on every deployment. Never commit it.
+#   - Rotate aa6531e6c0db6b2fba53bb133fac2e0a if it was ever deployed — it is
+#     in this repo's git history (commit 11873cab3) and must be treated public.
+#   - First-time setup: `docker exec -it hermes hermes setup`
 #
 services:
-  gateway:
+  hermes:
     build: .
     image: hermes-agent
     container_name: hermes
@@ -33,50 +73,50 @@ services:
     environment:
       - HERMES_UID=${HERMES_UID:-10000}
       - HERMES_GID=${HERMES_GID:-10000}
+
+      # --- OpenAI-compatible API server (port 8642) ---
       - API_SERVER_ENABLED=true
       - API_SERVER_HOST=0.0.0.0
-      - API_SERVER_KEY=${API_SERVER_KEY:?set API_SERVER_KEY in Dokploy env}
+      - API_SERVER_KEY=${API_SERVER_KEY:?set API_SERVER_KEY in Dokploy env (openssl rand -hex 32)}
+
+      # --- Supervised dashboard s6 service (port 9119) ---
+      - HERMES_DASHBOARD=1
+      - HERMES_DASHBOARD_HOST=0.0.0.0
+      - HERMES_DASHBOARD_PORT=9119
+      # Auth gate. Fails closed on a non-loopback bind without these.
+      - HERMES_DASHBOARD_BASIC_AUTH_USERNAME=${HERMES_DASH_USER:?set HERMES_DASH_USER in Dokploy env}
+      - HERMES_DASHBOARD_BASIC_AUTH_PASSWORD_HASH=${HERMES_DASH_PASSWORD_HASH:?set HERMES_DASH_PASSWORD_HASH in Dokploy env (see header for the generator)}
+      # Without a stable secret every restart invalidates all sessions.
+      - HERMES_DASHBOARD_BASIC_AUTH_SECRET=${HERMES_DASH_SESSION_SECRET:?set HERMES_DASH_SESSION_SECRET in Dokploy env (openssl rand -hex 32)}
     command: ["gateway", "run"]
     networks:
       - dokploy-network
     labels:
       - traefik.enable=true
       - traefik.docker.network=dokploy-network
+
+      # --- Router: gateway / OpenAI-compatible API ---
+      # `.service=` is required: this container defines more than one Traefik
+      # service, so routers must name the one they target explicitly.
       - traefik.http.routers.hermes-gw.rule=Host(`${HERMES_API_DOMAIN}`)
       - traefik.http.routers.hermes-gw.entrypoints=websecure
       - traefik.http.routers.hermes-gw.tls.certresolver=letsencrypt
+      - traefik.http.routers.hermes-gw.service=hermes-gw
       - traefik.http.services.hermes-gw.loadbalancer.server.port=8642
 
-  dashboard:
-    image: hermes-agent
-    container_name: hermes-dashboard
-    restart: unless-stopped
-    depends_on:
-      - gateway
-    volumes:
-      - hermes-data:/opt/data
-    environment:
-      - HERMES_UID=${HERMES_UID:-10000}
-      - HERMES_GID=${HERMES_GID:-10000}
-    # --insecure required: the dashboard refuses to bind 0.0.0.0 without it.
-    # Safe here only because it is reachable solely via Traefik (TLS) on the
-    # internal dokploy-network. STRONGLY recommended: add HTTP Basic Auth
-    # middleware on hermes.aniamodels.shop in Dokploy before real use.
-    command: ["dashboard", "--host", "0.0.0.0", "--no-open", "--insecure"]
-    networks:
-      - dokploy-network
-    labels:
-      - traefik.enable=true
-      - traefik.docker.network=dokploy-network
+      # --- Router: web dashboard ---
       - traefik.http.routers.hermes-dash.rule=Host(`${HERMES_DASH_DOMAIN}`)
       - traefik.http.routers.hermes-dash.entrypoints=websecure
       - traefik.http.routers.hermes-dash.tls.certresolver=letsencrypt
+      - traefik.http.routers.hermes-dash.service=hermes-dash
       - traefik.http.services.hermes-dash.loadbalancer.server.port=9119
-      # HTTP Basic Auth — dashboard stores API keys, must not be public.
-      # User/pass are in oracle-vps/.secrets/hermes_dash_{user,pass}. The value
-      # below is an apr1 htpasswd hash ($ doubled for compose interpolation).
+      # Outer HTTP Basic Auth gate, in front of the dashboard's own login page.
+      # HERMES_DASH_HTPASSWD holds a full htpasswd line (`admin:$apr1$...` or a
+      # bcrypt `admin:$2y$...`). Because it arrives via env substitution,
+      # compose does not re-interpolate the `$` characters — do NOT double them
+      # here, unlike an inline literal value.
       - traefik.http.routers.hermes-dash.middlewares=hermes-dash-auth
-      - traefik.http.middlewares.hermes-dash-auth.basicauth.users=admin:$$apr1$$aTBpiZNL$$KPvOg6Zpwz7bGO4W9v4bE/
+      - traefik.http.middlewares.hermes-dash-auth.basicauth.users=${HERMES_DASH_HTPASSWD:?set HERMES_DASH_HTPASSWD in Dokploy env (htpasswd -nB admin)}
 
 networks:
   dokploy-network:
