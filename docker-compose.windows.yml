@@ -20,6 +20,12 @@ services:
     environment:
       - HERMES_UID=10000
       - HERMES_GID=10000
+    # OpenAI-compatible API server (platforms.api_server in config.yaml).
+    # Bound to 127.0.0.1 on the host only — local clients (avatar_voice) can
+    # reach it, the LAN cannot. Do not change this to 0.0.0.0 without setting
+    # API_SERVER_KEY; the agent runs unsandboxed inside the container.
+    ports:
+      - "127.0.0.1:8642:8642"
     command: ["gateway", "run"]
 
   dashboard:
