@@ -16,6 +16,7 @@ services:
     restart: unless-stopped
     volumes:
       - ${USERPROFILE}/.hermes:/opt/data
+      - E:/backup_2026/Repositórios:/workspace/repos
     environment:
       - HERMES_UID=10000
       - HERMES_GID=10000
