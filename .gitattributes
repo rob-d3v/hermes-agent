@@ -8,3 +8,13 @@ web/package-lock.json linguist-generated=true
 Dockerfile  text eol=lf
 *.dockerfile text eol=lf
 docker/entrypoint.sh text eol=lf
+
+# s6-overlay service definitions and init scripts are extension-less, so the
+# rules above miss them. A CRLF in `type` makes s6-rc-compile abort at boot
+# with "invalid /etc/s6-overlay/s6-rc.d/<svc>/type: must be oneshot, longrun,
+# or bundle", and the container crash-loops behind `restart: unless-stopped`.
+# A CRLF in a cont-init.d shebang gives "exec: fatal: unable to exec sh: No
+# such file or directory" — the trailing \r becomes part of the interpreter
+# name.
+docker/s6-rc.d/**    text eol=lf
+docker/cont-init.d/** text eol=lf
